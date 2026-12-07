@@ -78,18 +78,30 @@ class NetworkDelayFault(FaultPlugin):
         port: int,
         params: dict[str, float],
     ) -> None:
+        # The client's connection is closed however this ends, including when
+        # stop() cancels it: since Python 3.12.1 Server.wait_closed() waits for
+        # every connection, so one left open would make stop() wait forever.
+        try:
+            await self._proxy(reader, writer, host, port, params)
+        finally:
+            writer.close()
+
+    async def _proxy(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        host: str,
+        port: int,
+        params: dict[str, float],
+    ) -> None:
         # Simulated packet loss at connection level.
         if self._rng.random() < params["drop_rate"]:
-            writer.close()
-            await writer.wait_closed()
             return
         try:
             upstream_r, upstream_w = await asyncio.wait_for(
                 asyncio.open_connection(host, port), timeout=5.0
             )
         except (TimeoutError, OSError):
-            writer.close()
-            await writer.wait_closed()
             return
 
         async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
@@ -106,13 +118,10 @@ class NetworkDelayFault(FaultPlugin):
 
         t1 = self._spawn(pipe(reader, upstream_w))
         t2 = self._spawn(pipe(upstream_r, writer))
-        await asyncio.gather(t1, t2)
-        for w in (writer, upstream_w):
-            try:
-                w.close()
-                await w.wait_closed()
-            except (ConnectionResetError, BrokenPipeError, OSError):  # pragma: no cover
-                pass
+        try:
+            await asyncio.gather(t1, t2)
+        finally:
+            upstream_w.close()
 
     def _delay(self, params: dict[str, float]) -> float:
         base = params["latency_ms"] + self._rng.uniform(-params["jitter_ms"], params["jitter_ms"])
@@ -122,12 +131,16 @@ class NetworkDelayFault(FaultPlugin):
         return self._port
 
     async def stop(self, target: Any, params: dict[str, float]) -> None:
+        # Stop accepting, end the handlers (which closes their connections),
+        # and only then wait for the listener. In the other order the wait
+        # never ends while a client keeps a keep-alive connection open.
         if self._listener is not None:
             self._listener.close()
-            await self._listener.wait_closed()
-            self._listener = None
         for t in list(self._tasks):
             t.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._listener is not None:
+            await self._listener.wait_closed()
+            self._listener = None
         self._port = None

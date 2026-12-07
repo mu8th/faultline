@@ -103,6 +103,36 @@ def test_drop_rate_drops_most_connections():
     run_async(scenario())
 
 
+def test_stop_returns_while_a_client_holds_a_keep_alive_connection():
+    """Regression: since Python 3.12.1 Server.wait_closed() waits for every open
+    connection, and the engine's probe client closes its connection only after
+    stop() returns. stop() must close client connections itself, or it hangs."""
+
+    async def scenario():
+        async def keep_open(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.read()  # never answers; holds the connection until the peer closes
+            writer.close()
+
+        server = await asyncio.start_server(keep_open, "127.0.0.1", 0)
+        target = _EchoTarget(server.sockets[0].getsockname()[1])
+        plugin = NetworkDelayFault()
+        params = plugin.validate_params({"latency_ms": 10})
+        await plugin.start(target, params)
+        proxy_port = plugin.proxy_port(target, params)
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        writer.write(b"GET / HTTP/1.1\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.1)  # the proxy is now piping both ways
+
+        await asyncio.wait_for(plugin.stop(target, params), timeout=5.0)
+
+        writer.close()
+        server.close()
+        await server.wait_closed()
+
+    run_async(scenario())
+
+
 def test_stop_closes_listener():
     async def scenario():
         server = await _start_echo_server()
